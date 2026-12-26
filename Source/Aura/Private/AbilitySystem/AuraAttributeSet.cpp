@@ -192,11 +192,13 @@ void UAuraAttributeSet::HandleIncomingDamage(const FEffectPropertiesEnhanced& Pr
 		}
 		else
 		{
+			if (Props.TargetProperties->Character->Implements<UCombatInterface>() && !ICombatInterface::Execute_IsBeingShocked(Props.TargetProperties->Character))
+			{
+				FGameplayTagContainer TagContainer;
+				TagContainer.AddTag(FAuraGameplayTags::Get().Effects_HitReact);
+				Props.TargetProperties->AbilitySystemComponent->TryActivateAbilitiesByTag(TagContainer);
+			}
 			
-			FGameplayTagContainer TagContainer;
-			TagContainer.AddTag(FAuraGameplayTags::Get().Effects_HitReact);
-			Props.TargetProperties->AbilitySystemComponent->TryActivateAbilitiesByTag(TagContainer);
-
 			const FVector& KnockbackForce = UAuraAbilitySystemLibrary::GetKnockbackForce(Props.SourceProperties->EffectContextHandle);
 			if (!KnockbackForce.IsNearlyZero(1.f))
 			{
