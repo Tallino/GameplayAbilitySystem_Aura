@@ -2810,18 +2810,210 @@ if (LevelUpInformation.Num() <= Level) return Level;
 
 ---
 
-- What a Shock
-  - So now we want to make some spells do more stuff with higher levels, in particular we are gonna make the firebolt shoot more bolts when its level 2 or above. To begin, we need to create the spread in AuraFireBolt.cpp, similar to how we did for the demon spawn: we create some spreads rotating around the Up vector, with the number of projectiles equal to the player level. Only difference with the demons is that this time we do const float DeltaSpread = ProjectileSpread / (NumProjectiles - 1) instead of const float DeltaSpread = ProjectileSpread / NumProjectiles; (please explain here why). In general, to avoid repeating, we put these algorithms in our blueprint library.
-  - Regarding the spawn of more projectiles, we want to make them go to a Homing Target. So in the bp of the firebolt GA, we get the target from the HitResult of the clickUnderMouse and then pass it through the spawn projectiles function. Finally, we take that target and assign it to the HomingTargetComponent of the projectile (it is an inbuilt member variable of the movementcomponent). If instead we are selecting a non-enemy actor, we simply create a scene component, set it where we were clicking, and set it to the same member variable of the projectile.
-  - Now we want to implement electrocute: we start by adding a state in the ABP that switches based on a boolean that we will later set via CombatInterface function in the character (and passed through to the animation). Then we focus on the activation of the ability by pressing: in GA_Electrocute, we call WaitInputRelease just after ActivateAbility, and then we call WaitInputPress right after. In cpp, we create a AbilityInputTagPressed in the ASC that is called by the already-existing one in playercontroller: the one in the ASC does the same as AbilityInputTagHeld, but it also calls InvokeReplicatedEvent, that mainly Calls local callbacks that are registered with the given Generic Replicated Event (explain here why it is fundamental, as without this function call, the ActivateAbility in BP wouldn't work). We also call this function in AbilityInputTagReleased. 
-  - Then we create the c++ AuraBeamSpell class (deriving from Aura Damage Gameplay Ability) and reparent the GA_Electrocute to this new class. This class will store info on the actor/location hit under the mouse and the owner player controller, thanks to blueprint callable functions that we will call in BP (in GA_Electrocute) right after the TargetDataUnderMouse call, passing through the HitResult.
-  - Now we want the electrocute to have its own montage so we add it as member variable in BP: so we create the montage, assign the usual machinery of event sending + motion warping. Then we will update the facing target, play the montage, and mainly set/unset the InShockLoop bool to the animMontage to keep it in the shock-loop montage state while we keep the mouse pressed. We also quickly want to block movement/firebolts and any kind of other stuff while channeling, so we create 4 block tags that will be checked in the PlayerController before ability pressing/holding/releasing/cursortracing/niagara spawning. So in these functions, we will early return in case the ASC has those tags, while In GA_Electrocute, we statically add the tags to the abilities' Activation Owned Tags.
-  - For the sound, we use a gameplay cue (as they are replicated), that we will call with ExecuteGameplayCueOnOwner inside GA_Electrocute. This will happen through a gameplaycue ShockBurst tag added in the editor. We will also add in the game.ini file a path indicator to a newly created folder where we will hold our cues so to optimize the engine's research (notify paths).
-  - For the niagara, we use a gameplay notify actor (as is instanced and non static): we create it in BP as an actor and we spawn it in GA_Electrocute with AddGameplayCueOnActor, passing it a newly created gameplay cue struct that we fill in with the MouseHitLocation and the Weapon object (getter created on CombatInterface and derived in AuraCharacterBase in cpp): this struct will be passed and used in the overriden WhileActive function in the GC_ShockLoop newly created actor: it takes the struct, spawns the niagara at the TipSocket location of the weapon, and sets the BeamEnd niagara variable to the MouseHitLocation where the beam needs to end. Also, we add a sound that we attach to the gameplaycue target attach component (with a fadeout added to OnDestroy). 
-  - We also add a trace channel (called Target, defaulted to block, in the editor), and then we also #define ECC_Target ECollisionChannel::ECC_GameTraceChannel2 in Aura.h, and we use to trace against in GetHitResultUnderCursor (this will help us point the shock wherever we want, also at the top of certain blocks). Also we set our blocking volumes (set all around the map) to ignore this new target trace channel, and our FadeActors to set/unset the target trace channel to visibility/block based on the boolean that helped us fadeOut/fadeIn the visibility when our character goes behind a certain volume.
-  - Now we want to implement the fact that if we target an enemy but there is an enemy in between, the beam should stop at the first enemy hit: we create blueprintcallable function TraceFirstTarget which simply sphere-traces from the owner's socket location to the BeamTargetLocation, and storing the HitResult's Impact Point and Actor hit to the MouseHitLocation and MouseHitActor, respectively. In BP, in GA_Electrocute we store either the MouseHitActor or the Owner based on if we actually hit an enemy or not (that is, if it implements the combat interface). In GC_ShockLoop, we set the SourceObject (actor hit) or the MouseHitLocation as the BeamEnd based on the same branch logic of what/who we actually hit.
-  - Now we are also ready to make the beam hop to additional targets based on the distance: we create another blueprint callable cpp function StoreAdditionalTargets, that first calls the already existing GetLivePlayersWithinRadius, and then a new blueprint library function called GetClosestTargets, whose job is to find all the closest targets starting from an origin, with constraints on the distance and MaxAdditionalTargets. StoreAdditionalTargets then gets called in BP at the end of GA_Electrocute, filling out an array of Actors that will be our "closest ones". Finally, in BP, we create a gameplaycue for each additional target, save the actor-gc pair in a map and apply the gc to the target. We will then exploit this map to remove them later on. Adding cues to the additional target, makes the GC OnActive event graph trigger with new start/end beam locations, creating the beam star dispersion on the nearest targets.   - Then we add the usual machinery for cost and cooldown (both GEs that self apply and are assigned to GA_Electrocute, and had to also create also for both + electrocute cooldown tag).
-  - Now we want to apply cost and damage: we CommitAbilityCost every DamageDeltaTime thanks to a timer. In case we finish our mana, we clear/invalidate the timer and end ability. Otherwise, we check if the target is alive, and if it is, we apply damage by creating the usual spec/contect machinery, and selfapplying it to the ASC of the target, passing in the usual set tag by caller magnitude (electroshock tag) + scalable float derived from a GetDamageAtLevel created in AuraDamageGameplayAbility class. For the subseqeuent targets, we simply call this ApplyDamagefunction again in a for loop for every element of the AdditionalTarget array that we stored before during our gameplay cue application.
-  - We want to broadcast when the primary/additional targets die, so we take the OnDeath cpp delegate, bind it to 2 different blueprint pure functions in AuraBeamSpell (one for primary target and the other for additional target), and trigger the broadcast in the Die() function. In BP, when the broadcast triggers 2 distinct events that mainly remove the gameplay cue from the dead targets, and in case of additional targets dead, they get removed from the additional targets array too. Other small polishing includes min spell time to click in order to have the ability activated (even if we are not holding the mouse button), and validating ASC and targets in ApplyDamage/ApplyDamageSingleTarget in order to avoid nullpointers. Finally, to solve a small bug regarding firebolts where they remain still and hovering if they are casted while the target dies, we calculate, in the tick, the distance of the actor between the ticks: if they are less than a threshold, it means its standing still, and we can safely explode it.
-  - Now we want to implement a stun (debuff associated to the electrocute): we mainly handle it in the PrepareToEndAbility in the eventgraph, so when we finally release the mouse button/shock loop, it actually calls our ApplyDamage function: the stun is indeed a GE (just like the fire debuff), but that makes 0 debuff damage. For animation, we create a stunned variable in the Character that is set when custom callback function StunTagChanged is called. This is bound at InitAbilityActorInfo time with the usual RegisterGameplayTagEvent that reads the debuff tag removal/addition. This stunned status in the code will then be read, and set to a variable in the anim graph that will guide the stun animations and other impediments (such as, for when Aura is stunned, no move, no cast etc. during the stun duration). Same reasoning is applied for a new decorator in the BT of the enemies so that they do not do anything while they are stunned. Finally, in Debuff() function in the AttributeSet (and in a rep notifier Rep_OnStunned for replication purposes), we check for the stun tag, and we apply the CursorTrace and InputPressed/Released/Held block tags to the player.
-  - Finally we want a stun niagara effect, and we add it to AuraCharacterBase: we add it as a component in the constructor, of type DebuffNiagaraComponent just like we did for the burn: the component will automatically bind at constructor time to the tag change callback and waits for the stun trigger. The niagara is also replicated to clients with an OnRep notifier, which activates/deactivates the stun based on the boolean. Also, we want a shock loop animation to add to enemies (instead of hitreacting a lot of consecutive times during the shock loop): we add a boolean to the combat interface (with getters and setters) and then overriden (implemented) by the CharacterBase. Then in ABP_Enemy, we check for the boolean on the character in order to set it on the ABP and use it as a transition bool to the shocked state. The setting of the boolean on the character is made in GA_Electrocute, right after applying the beam. The removal happens in the same way, in EndAbility, right after the removal of the gameplay cues. Also, in AttributeSet we check for the beingShocked bool not being set before HitReacting.
+## What a Shock
+
+### Level-Scaled Multi-Projectile FireBolt
+
+**Concept**: FireBolt fires multiple bolts at level 2+.
+
+**Spread Generation** (AuraFireBolt.cpp):
+- Similar to demon summon spread - rotate around Up vector
+- Number of projectiles scales with player level
+
+**Critical Formula Difference**:
+```cpp
+// Demon spawn (fills a sector):
+DeltaSpread = SpawnSpread / NumMinions;
+
+// FireBolt (spans endpoint-to-endpoint):
+DeltaSpread = ProjectileSpread / (NumProjectiles - 1);
+```
+
+**Why `(NumProjectiles - 1)`**:
+- With N projectiles, there are N-1 *gaps* between them
+- Dividing by (N-1) places the first and last projectile exactly on the spread edges, distributing the rest evenly between
+- Dividing by N (demon style) leaves a gap at the end - fine for scattered spawns, but wrong for a symmetric fan where you want bolts at both extremes
+- **Example**: 3 projectiles across a 90° spread → DeltaSpread = 45°, placing bolts at -45°, 0°, +45° (edges included)
+- **Edge case**: guard against N == 1 (single projectile) to avoid division by zero - a lone bolt just fires straight ahead
+
+**Code Reuse**: Spread algorithms moved to Blueprint Library to avoid duplication.
+
+### Homing Projectiles
+
+**Target Acquisition** (GA_FireBolt Blueprint):
+- Get target from HitResult of cursor trace
+- Pass through SpawnProjectiles function
+- Assign to projectile's `HomingTargetComponent` (built-in ProjectileMovementComponent member)
+
+**Non-Enemy Targeting**:
+- Create scene component at click location
+- Set as homing target
+- **Purpose**: Projectiles curve toward clicked ground position even without an enemy target
+
+**Design Benefit**: Leverages UE's built-in homing movement rather than custom tracking code.
+
+### Electrocute Ability Setup
+
+**Channeled Ability Foundation**: Electrocute is a held/channeled beam spell.
+
+**Input Handling** (GA_Electrocute):
+- `WaitInputRelease` after ActivateAbility
+- `WaitInputPress` after
+
+**ASC Input Function**:
+- New `AbilityInputTagPressed()` in ASC (called by PlayerController's existing version)
+- Mirrors `AbilityInputTagHeld` but adds `InvokeReplicatedEvent()`
+
+**Why InvokeReplicatedEvent is Critical**:
+- Calls local callbacks registered with Generic Replicated Events
+- WaitInputPress/WaitInputRelease ability tasks register as replicated events
+- **Without it**: The ability tasks never receive input notifications, so the Blueprint's ActivateAbility flow (which waits on these tasks) would stall
+- Essentially bridges raw input to the GAS replicated event system that channeled abilities depend on
+
+### AuraBeamSpell Class
+
+**New Base Class**: `AuraBeamSpell` (derives from AuraDamageGameplayAbility).
+- GA_Electrocute reparented to it
+- Stores: hit actor/location under mouse, owning PlayerController
+- Blueprint callable functions populate data after TargetDataUnderMouse (passing HitResult)
+
+### Beam Animation & Channeling
+
+**Montage Setup**:
+- Electrocute montage with event sending + motion warping
+- `InShockLoop` bool keeps animation in shock-loop state while mouse held
+
+**Channeling Block Tags**:
+- 4 block tags prevent movement/firebolts/other actions while channeling
+- Checked in PlayerController before: ability press/hold/release, cursor trace, Niagara spawn
+- **Implementation**: Early return if ASC has block tags
+- Added to ability's Activation Owned Tags (granted while active)
+
+**Design Rationale**: Block tags create a clean "channeling lock" - the player commits to the beam, can't move or cast other spells, mirroring classic channeled-spell game feel.
+
+### Beam Audio & VFX via Gameplay Cues
+
+**Sound (ExecuteGameplayCueOnOwner)**:
+- `GameplayCue.ShockBurst` tag
+- Replicated automatically
+- **Optimization**: Add cue folder path to Game.ini (notify paths) to speed the engine's cue lookup
+
+**Niagara (Gameplay Notify Actor)**:
+- Uses GameplayCueNotify_Actor (instanced, non-static)
+- Spawned via `AddGameplayCueOnActor` with a custom cue struct
+- Struct contains: MouseHitLocation, Weapon object (via CombatInterface getter)
+- `WhileActive()` override in GC_ShockLoop:
+  - Spawns Niagara at weapon TipSocket
+  - Sets `BeamEnd` variable to MouseHitLocation
+- Sound attached to cue target, fadeout on destroy
+
+**Why Notify Actor vs. Static**: The beam is a persistent, stateful effect needing its own instance per cast - the actor variant maintains state, unlike one-shot static cues.
+
+### Target Trace Channel
+
+**Custom Channel**: `Target` channel (defaults to block)
+- `#define ECC_Target ECollisionChannel::ECC_GameTraceChannel2` in Aura.h
+- Used in `GetHitResultUnderCursor`
+- **Purpose**: Point the beam precisely, even atop geometry
+
+**Channel Configuration**:
+- Blocking volumes ignore the Target channel
+- FadeActors toggle Target visibility/block based on the fade boolean
+- **Result**: Beam aims correctly while respecting the fade system
+
+### Beam Blocking by First Enemy
+
+**TraceFirstTarget Function**:
+- Sphere-trace from owner socket to BeamTargetLocation
+- Store Impact Point and hit actor
+- **Purpose**: Beam stops at the first enemy, not passing through to a farther target
+
+**Branch Logic** (GA_Electrocute):
+- Store MouseHitActor (if enemy hit) or Owner
+- GC_ShockLoop sets BeamEnd to the hit actor or location accordingly
+
+### Chain Lightning (Beam Hopping)
+
+**StoreAdditionalTargets Function**:
+- Calls `GetLivePlayersWithinRadius`
+- New `GetClosestTargets` library function:
+  - Finds closest targets from origin
+  - Constrains by distance and MaxAdditionalTargets
+
+**Beam Dispersion**:
+- Called at end of GA_Electrocute, fills the "closest ones" array
+- Create a Gameplay Cue per additional target
+- Save actor-cue pairs in a map (for later removal)
+- Applying cues triggers each GC's OnActive with new beam start/end locations
+- **Result**: Star-shaped beam dispersion to nearest targets
+
+### Beam Cost & Damage
+
+**Cost/Cooldown**: Standard GEs (self-apply, assigned to GA, cooldown tag created).
+
+**Periodic Cost Application**:
+- `CommitAbilityCost` every DamageDeltaTime via timer
+- If mana depleted: clear timer, end ability
+- Else: check target alive, apply damage
+
+**Damage Application**:
+- Standard spec/context machinery, self-applied to target ASC
+- SetByCaller magnitude (electroshock tag) + scalable float from `GetDamageAtLevel`
+- **Chain damage**: Loop ApplyDamage over the AdditionalTargets array
+
+### Death Handling for Beam Targets
+
+**OnDeath Delegate Binding**:
+- Bind to two Blueprint Pure functions in AuraBeamSpell (primary vs. additional target)
+- Triggered in `Die()`
+
+**Blueprint Response**:
+- Primary death: remove gameplay cue
+- Additional target death: remove cue AND remove from AdditionalTargets array
+
+**Polish & Bug Fixes**:
+- Minimum spell time to activate (even without holding)
+- Validate ASC and targets in ApplyDamage (nullptr safety)
+- **FireBolt hover fix**: If a homing target dies, projectiles would hover in place
+  - Solution: Track inter-tick distance; if below threshold (standing still), detonate
+  - **Why**: A homing projectile with a dead target has nowhere to go, so it stalls - detecting the stall and exploding cleans it up
+
+### Stun Debuff
+
+**Stun as Zero-Damage Debuff**:
+- Handled in `PrepareToEndAbility` (on mouse release)
+- Stun is a GE like the fire debuff, but with 0 debuff damage
+
+**Stun Animation & Blocking**:
+- `Stunned` variable in Character, set via `StunTagChanged` callback
+- Bound at InitAbilityActorInfo via RegisterGameplayTagEvent (reads debuff tag add/removal)
+- Anim graph reads the variable for stun animations
+- Player stunned: no move, no cast during duration
+- **Enemy BT**: New decorator prevents actions while stunned
+
+**Stun Blocking Tags** (Debuff() in AttributeSet + OnRep_Stunned):
+- Check stun tag, apply cursor trace and input block tags to the player
+- **Replication**: Rep notifier ensures stun state syncs to clients
+
+### Stun Niagara & Enemy Shock Loop
+
+**Stun Niagara** (AuraCharacterBase):
+- DebuffNiagaraComponent (same as burn)
+- Auto-binds to tag change at constructor
+- Replicated via OnRep notifier (activate/deactivate on boolean)
+
+**Enemy Shock Loop Animation**:
+- **Problem**: Enemies hit-react repeatedly during the beam channel (looks bad)
+- **Solution**: `BeingShocked` boolean in CombatInterface (getters/setters)
+- Implemented in CharacterBase
+- ABP_Enemy reads the boolean → transition to shocked state
+- Set in GA_Electrocute after beam application, removed in EndAbility
+- AttributeSet checks `BeingShocked` before HitReacting
+- **Result**: Smooth continuous shock animation instead of stuttering hit reactions
+
+**Design Benefits**:
+- **Built-in Systems**: Homing movement and gameplay cues leverage engine features over custom code
+- **Replicated Effects**: Gameplay cues handle beam VFX/audio across clients
+- **State Management**: Block tags and boolean flags cleanly manage channeling/stun states
+- **Robust Edge Cases**: Dead-target handling, hover fix, and nullptr validation demonstrate production-quality polish
+
